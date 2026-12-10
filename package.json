@@ -1,0 +1,17 @@
+{
+  "name": "steam-auto-immediate-updates",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "repository": "https://github.com/Rakanrkk/steam-auto-immediate-updates",
+  "scripts": {
+    "build": "starlight pack",
+    "build:release": "starlight pack -o dist --release",
+    "prepare": "starlight lsp"
+  },
+  "devDependencies": {
+    "@steambrew/starlight": "^1.1.7",
+    "@types/react": "19.1.1",
+    "@types/react-dom": "19.1.1"
+  }
+}

@@ -1,0 +1,16 @@
+[plugin]
+id = "rakanrkk.auto-immediate-updates"
+name = "Auto Immediate Updates"
+version = "1.0.0"
+author = "Rakanrkk"
+description = "Automatically switches installed Steam games using the global update setting to Immediately download updates."
+
+[backend]
+entry = "backend/main.lua"
+sources = ["backend/**/*.lua"]
+
+[frontend]
+entry = "frontend/index.tsx"
+
+[compiler]
+output_path = "auto"
