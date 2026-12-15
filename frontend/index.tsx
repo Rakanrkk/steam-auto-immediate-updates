@@ -1,10 +1,10 @@
-import { ButtonItem, definePlugin, Field, ToggleField } from 'millennium';
+import { pluginConfig, ButtonItem, definePlugin, Field, ToggleField } from 'millennium';
 import { useEffect, useState } from 'react';
 
 declare const SteamClient: {
 	User: {
 		RegisterForLoginStateChange(cb: (accountName: string, state: number) => void): { unregister(): void };
-		RegisterForCurrentUserChanges(cb: (user: { strSteamID?: string }) => void): void;
+		RegisterForCurrentUserChanges(cb: (user: { strSteamID?: string }) => void): Subscription;
 	};
 	InstallFolder: {
 		GetInstallFolders(): Promise<Array<{ vecApps: Array<{ nAppID: number }> }>>;
@@ -32,6 +32,7 @@ interface PluginConfig {
 
 interface ScanStatus {
 	scanning: boolean;
+	restoring?: boolean;
 	totalApps: number;
 	updatedCount: number;
 	lastRun: string;
@@ -42,10 +43,11 @@ const isZh = typeof navigator !== 'undefined' && navigator.language?.toLowerCase
 
 const t = isZh
 	? {
+			idle: '等待扫描',
 			waitingLogin: '等待账号登录',
 			waitingLoginHint: '等待账号登录（登录后将自动扫描）',
 			scanning: '正在扫描已安装游戏…',
-			scanError: (msg: string) => `扫描出错：${msg}`,
+			scanError: (msg: string) => `出错：${msg}`,
 			scanSummary: (total: number, updated: number, lastRun: string) =>
 				`已扫描 ${total} 项，本次切换 ${updated} 项（上次：${lastRun}）`,
 			enableLabel: '启用自动设为立即下载更新',
@@ -58,12 +60,17 @@ const t = isZh
 			scanBtnBusy: '扫描中…',
 			scanBtnIdle: '立即扫描',
 			statusLabel: '状态',
+			restore: '恢复之前的设置',
+			restoreHint: '关闭自动扫描，恢复当前账号下由插件改为立即下载且仍保持该设置的已安装游戏。',
+			restoring: '正在恢复…',
+			restored: (count: number) => `已恢复 ${count} 项，自动扫描已关闭`,
 		}
 	: {
+			idle: 'Waiting for scan',
 			waitingLogin: 'Waiting for login',
 			waitingLoginHint: 'Waiting for account login (will scan automatically)',
 			scanning: 'Scanning installed apps…',
-			scanError: (msg: string) => `Scan error: ${msg}`,
+			scanError: (msg: string) => `Error: ${msg}`,
 			scanSummary: (total: number, updated: number, lastRun: string) =>
 				`Scanned ${total} apps, switched ${updated} (last: ${lastRun})`,
 			enableLabel: 'Auto-set Immediately download updates',
@@ -76,37 +83,22 @@ const t = isZh
 			scanBtnBusy: 'Scanning…',
 			scanBtnIdle: 'Scan now',
 			statusLabel: 'Status',
+			restore: 'Restore previous settings',
+			restoreHint: 'Turns off automatic scans and restores installed games still set to immediate updates by this plugin for this account.',
+			restoring: 'Restoring…',
+			restored: (count: number) => `Restored ${count} apps. Automatic scans are off.`,
 		};
 
 const STORAGE_KEY = 'auto_immediate_updates_v1';
+type Originals = Record<string, 0 | 3>;
+type Subscription = { unregister(): void };
 
-function loadConfig(): PluginConfig {
-	try {
-		const raw = localStorage.getItem(STORAGE_KEY);
-		if (raw) {
-			const parsed = JSON.parse(raw);
-			return {
-				enabled: parsed.enabled !== false,
-				overrideSteamDecide: Boolean(parsed.overrideSteamDecide),
-			};
-		}
-	} catch {
-		// ignore
-	}
-	return { enabled: true, overrideSteamDecide: false };
-}
-
-function saveConfig(cfg: PluginConfig) {
-	try {
-		localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
-	} catch {
-		// ignore
-	}
-}
-
-let isLoggedIn = false;
+let currentConfig: PluginConfig = { enabled: false, overrideSteamDecide: false };
+let ready = false;
+let saving = false;
+let account = '';
+let generation = 0;
 let debounceTimer: number | undefined;
-let currentConfig: PluginConfig = loadConfig();
 let currentStatus: ScanStatus = {
 	scanning: false,
 	totalApps: 0,
@@ -115,119 +107,163 @@ let currentStatus: ScanStatus = {
 };
 const statusListeners = new Set<(s: ScanStatus) => void>();
 
-function setStatus(next: ScanStatus) {
-	currentStatus = next;
-	statusListeners.forEach((fn) => fn(next));
+function setStatus(patch: Partial<ScanStatus>) {
+	currentStatus = { ...currentStatus, ...patch };
+	statusListeners.forEach((fn) => fn(currentStatus));
+}
+
+async function saveConfig(next: PluginConfig) {
+	await pluginConfig.set('settings', JSON.stringify(next));
+	currentConfig = next;
+}
+
+async function loadConfig() {
+	const raw = (await pluginConfig.getAll<Record<string, string>>())?.settings;
+	if (raw != null) {
+		const parsed = JSON.parse(raw);
+		if (typeof parsed.enabled !== 'boolean' || typeof parsed.overrideSteamDecide !== 'boolean') {
+			throw new Error('Invalid plugin settings');
+		}
+		currentConfig = parsed;
+		return;
+	}
+	let legacy;
+	try {
+		legacy = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+	} catch {
+		legacy = {};
+	}
+	await saveConfig({ enabled: legacy?.enabled !== false, overrideSteamDecide: legacy?.overrideSteamDecide === true });
 }
 
 function scheduleScan(delayMs = 2000) {
-	if (!isLoggedIn || !currentConfig.enabled) return;
+	if (!account || !ready || !currentConfig.enabled) return;
 	if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
 	debounceTimer = window.setTimeout(() => {
-		scanAllInstalledApps();
+		debounceTimer = undefined;
+		if (saving || currentStatus.scanning) scheduleScan();
+		else run();
 	}, delayMs);
 }
 
-function enforceApp(appid: number, cfg: PluginConfig): Promise<boolean> {
+function unsubscribe(handle?: Subscription) {
+	try {
+		handle?.unregister();
+	} catch (err) {
+		console.warn('[auto-immediate-updates] Unregister failed', err);
+	}
+}
+
+const pending = new Set<() => void>();
+
+function readBehavior(id: number): Promise<number | undefined> {
 	return new Promise((resolve) => {
-		let settled = false;
-		let handle: { unregister(): void } | undefined;
-
-		const timer = window.setTimeout(() => {
-			if (!settled) {
-				settled = true;
-				try {
-					handle?.unregister();
-				} catch {
-					// ignore
-				}
-				resolve(false);
-			}
-		}, 5000);
-
+		let handle: Subscription | undefined;
+		const finish = (value?: number) => {
+			if (!pending.delete(cancel)) return;
+			window.clearTimeout(timer);
+			unsubscribe(handle);
+			resolve(value);
+		};
+		const cancel = () => finish();
+		pending.add(cancel);
+		const timer = window.setTimeout(cancel, 5000);
 		try {
-			handle = SteamClient.Apps.RegisterForAppDetails(appid, (details) => {
-				if (settled || !details) return;
-				settled = true;
-				window.clearTimeout(timer);
-				try {
-					handle?.unregister();
-				} catch {
-					// ignore
-				}
-
-				if (!details.bHasAnyLocalContent || details.bIsThirdPartyUpdater) {
-					resolve(false);
-					return;
-				}
-
-				const val = details.eAutoUpdateValue;
-				const shouldUpdate = val === 0 || (cfg.overrideSteamDecide && val === 3);
-				if (shouldUpdate) {
-					SteamClient.Apps.SetAppAutoUpdateBehavior(appid, 2);
-					resolve(true);
-				} else {
-					resolve(false);
-				}
+			handle = SteamClient.Apps.RegisterForAppDetails(id, (details) => {
+				if (!details) return;
+				finish(details.bHasAnyLocalContent && !details.bIsThirdPartyUpdater ? details.eAutoUpdateValue : undefined);
 			});
+			// Steam can deliver a cached value before returning the handle.
+			if (!pending.has(cancel)) unsubscribe(handle);
 		} catch {
-			if (!settled) {
-				settled = true;
-				window.clearTimeout(timer);
-				resolve(false);
-			}
+			cancel();
 		}
 	});
 }
 
-async function scanAllInstalledApps(): Promise<void> {
-	if (!isLoggedIn) {
-		setStatus({ ...currentStatus, scanning: false, lastRun: t.waitingLogin });
-		return;
-	}
-	if (!currentConfig.enabled || currentStatus.scanning) return;
-
-	setStatus({ ...currentStatus, scanning: true, lastError: undefined });
+async function run(restore = false) {
+	if (!ready || saving || currentStatus.scanning || !account || (!restore && !currentConfig.enabled)) return;
+	const session = generation;
+	const key = 'originals_' + account;
+	setStatus({ scanning: true, restoring: restore, lastError: undefined });
 	try {
+		if (restore && currentConfig.enabled) {
+			saving = true;
+			try {
+				await saveConfig({ ...currentConfig, enabled: false });
+			} finally {
+				saving = false;
+				setStatus({});
+			}
+		}
+		const raw = (await pluginConfig.getAll<Record<string, string>>())?.[key];
+		const originals: Originals = JSON.parse(raw ?? '{}');
+		if (!originals || typeof originals !== 'object' || Array.isArray(originals) ||
+			Object.entries(originals).some(([k, v]) => !/^[1-9]\d*$/.test(k) || (v !== 0 && v !== 3))) {
+			throw new Error('Invalid restore history');
+		}
 		const folders = await SteamClient.InstallFolder.GetInstallFolders();
-		const appIds = new Set<number>();
+		const installed = new Set<number>();
 		for (const folder of folders || []) {
-			for (const app of folder.vecApps || []) {
-				if (typeof app?.nAppID === 'number' && app.nAppID > 0) {
-					appIds.add(app.nAppID);
-				}
+			for (const { nAppID } of folder.vecApps || []) {
+				if (Number.isSafeInteger(nAppID) && nAppID > 0 && (!restore || nAppID in originals)) installed.add(nAppID);
 			}
 		}
 
-		const list = Array.from(appIds);
+		const ids = Array.from(installed);
 		let updated = 0;
-		const concurrency = 8;
+		for (let i = 0; i < ids.length; i += 8) {
+			if (generation !== session) return;
+			const batch = ids.slice(i, i + 8);
+			const values = await Promise.all(batch.map(readBehavior));
+			if (generation !== session) return;
+			const changes = new Map<number, number>();
+			let dirty = false;
+			batch.forEach((id, index) => {
+				const value = values[index];
+				if (value === 2) {
+					if (restore) changes.set(id, originals[id]);
+				} else if (!restore && (value === 0 || (value === 3 && currentConfig.overrideSteamDecide))) {
+					originals[id] = value;
+					changes.set(id, 2);
+					dirty = true;
+				} else if ((value === 0 || value === 1 || value === 3) && id in originals) {
+					// The user has since chosen a different policy.
+					delete originals[id];
+					dirty = true;
+				}
+			});
 
-		for (let i = 0; i < list.length; i += concurrency) {
-			const batch = list.slice(i, i + concurrency);
-			const results = await Promise.all(batch.map((id) => enforceApp(id, currentConfig)));
-			for (const changed of results) {
-				if (changed) updated++;
+			// Persist the batch before changing Steam. Keep failed or unreadable entries for retry.
+			if (!restore && dirty) await pluginConfig.set(key, JSON.stringify(originals));
+			for (const [id, value] of changes) {
+				if (generation !== session) return;
+				await SteamClient.Apps.SetAppAutoUpdateBehavior(id, value);
+				if (restore) {
+					delete originals[id];
+					dirty = true;
+				}
+				updated++;
 			}
+			if (restore && dirty) await pluginConfig.set(key, JSON.stringify(originals));
 		}
-
-		const now = new Date().toLocaleTimeString();
-		console.log(`[auto-immediate-updates] Scanned ${list.length} apps, switched ${updated} to immediate update.`);
-		setStatus({
-			scanning: false,
-			totalApps: list.length,
-			updatedCount: updated,
-			lastRun: now,
-		});
+		if (generation === session) setStatus({ totalApps: ids.length, updatedCount: updated, lastRun: new Date().toLocaleTimeString() });
 	} catch (err) {
-		const msg = err instanceof Error ? err.message : String(err);
-		console.error('[auto-immediate-updates] Scan failed:', msg);
-		setStatus({
-			...currentStatus,
-			scanning: false,
-			lastError: msg,
-		});
+		if (generation === session) setStatus({ lastError: String(err) });
+	} finally {
+		if (generation === session) setStatus({ scanning: false });
 	}
+}
+
+function changeAccount(id: string) {
+	if (account === id) return;
+	account = id;
+	generation++;
+	pending.forEach(cancel => cancel());
+	if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
+	debounceTimer = undefined;
+	setStatus({ scanning: false, restoring: false, lastRun: t.waitingLogin, lastError: undefined });
+	scheduleScan();
 }
 
 async function waitForSteamClientReady(timeoutMs = 30000, isDisposed?: () => boolean): Promise<boolean> {
@@ -236,11 +272,12 @@ async function waitForSteamClientReady(timeoutMs = 30000, isDisposed?: () => boo
 		if (isDisposed?.()) return false;
 		if (
 			typeof SteamClient !== 'undefined' &&
-			SteamClient?.User?.RegisterForLoginStateChange &&
-			SteamClient?.User?.RegisterForCurrentUserChanges &&
-			SteamClient?.InstallFolder?.GetInstallFolders &&
-			SteamClient?.Apps?.RegisterForAppDetails &&
-			SteamClient?.Apps?.SetAppAutoUpdateBehavior
+			typeof SteamClient?.User?.RegisterForLoginStateChange === 'function' &&
+			typeof SteamClient?.User?.RegisterForCurrentUserChanges === 'function' &&
+			typeof SteamClient?.InstallFolder?.GetInstallFolders === 'function' &&
+			typeof SteamClient?.InstallFolder?.RegisterForInstallFolderChanges === 'function' &&
+			typeof SteamClient?.Apps?.RegisterForAppDetails === 'function' &&
+			typeof SteamClient?.Apps?.SetAppAutoUpdateBehavior === 'function'
 		) {
 			return true;
 		}
@@ -251,61 +288,35 @@ async function waitForSteamClientReady(timeoutMs = 30000, isDisposed?: () => boo
 
 function initializePlugin(): () => void {
 	let disposed = false;
-	let loginHandle: { unregister(): void } | undefined;
-	let folderHandle: { unregister(): void } | undefined;
-
-	waitForSteamClientReady(30000, () => disposed).then((ready) => {
-		if (!ready || disposed) {
-			if (!disposed) {
-				console.warn('[auto-immediate-updates] SteamClient APIs did not become ready in time.');
-			}
-			return;
-		}
-
-		loginHandle = SteamClient.User.RegisterForLoginStateChange((_accountName, state) => {
+	const handles: Subscription[] = [];
+	async function init() {
+		await loadConfig();
+		if (disposed) return;
+		if (!(await waitForSteamClientReady(30000, () => disposed))) throw new Error('SteamClient unavailable');
+		if (disposed) return;
+		handles.push(SteamClient.User.RegisterForLoginStateChange((_name, state) => {
 			if (disposed) return;
-			const logged = state === 7;
-			isLoggedIn = logged;
-			if (logged) {
-				scheduleScan(2000);
-			}
-		});
-
-		SteamClient.User.RegisterForCurrentUserChanges((user) => {
-			if (disposed) return;
-			const logged = Boolean(user?.strSteamID && user.strSteamID !== '0');
-			if (logged && !isLoggedIn) {
-				isLoggedIn = true;
-				scheduleScan(2000);
-			} else if (!logged) {
-				isLoggedIn = false;
-			}
-		});
-
-		folderHandle = SteamClient.InstallFolder.RegisterForInstallFolderChanges(() => {
-			if (disposed) return;
-			if (isLoggedIn && currentConfig.enabled) {
-				scheduleScan(2000);
-			}
-		});
+			if (state === 7) scheduleScan();
+			else changeAccount('');
+		}));
+		handles.push(SteamClient.User.RegisterForCurrentUserChanges((user) => {
+			if (!disposed) changeAccount(user?.strSteamID && user.strSteamID !== '0' ? user.strSteamID : '');
+		}));
+		handles.push(SteamClient.InstallFolder.RegisterForInstallFolderChanges(() => {
+			if (!disposed) scheduleScan();
+		}));
+		ready = true;
+		setStatus({});
+		scheduleScan();
+	}
+	init().catch(err => {
+		if (!disposed) setStatus({ lastError: String(err) });
 	});
-
 	return () => {
 		disposed = true;
-		if (debounceTimer !== undefined) {
-			window.clearTimeout(debounceTimer);
-			debounceTimer = undefined;
-		}
-		try {
-			loginHandle?.unregister();
-		} catch {
-			// ignore
-		}
-		try {
-			folderHandle?.unregister();
-		} catch {
-			// ignore
-		}
+		ready = false;
+		changeAccount('');
+		handles.forEach(unsubscribe);
 	};
 }
 
@@ -316,56 +327,72 @@ const PluginIcon = () => (
 );
 
 const SettingsContent = () => {
-	const [cfg, setCfg] = useState<PluginConfig>(currentConfig);
+	const cfg = currentConfig;
 	const [status, setLocalStatus] = useState<ScanStatus>(currentStatus);
 
 	useEffect(() => {
 		const listener = (s: ScanStatus) => setLocalStatus(s);
 		statusListeners.add(listener);
+		listener(currentStatus);
 		return () => {
 			statusListeners.delete(listener);
 		};
 	}, []);
 
-	const updateCfg = (patch: Partial<PluginConfig>) => {
-		const next = { ...cfg, ...patch };
-		currentConfig = next;
-		saveConfig(next);
-		setCfg(next);
+	const busy = !ready || saving || status.scanning;
+	const updateCfg = async (patch: Partial<PluginConfig>) => {
+		if (!ready || saving || currentStatus.scanning) return;
+		saving = true;
+		setStatus({ lastError: undefined, restoring: false });
+		try {
+			await saveConfig({ ...currentConfig, ...patch });
+			if (patch.enabled) scheduleScan(0);
+		} catch (err) {
+			setStatus({ lastError: String(err) });
+		} finally {
+			saving = false;
+			setStatus({});
+		}
 	};
 
 	const statusText = status.scanning
-		? t.scanning
+		? (status.restoring ? t.restoring : t.scanning)
 		: status.lastError
 			? t.scanError(status.lastError)
-			: !isLoggedIn && status.lastRun === t.waitingLogin
-				? t.waitingLoginHint
-				: t.scanSummary(status.totalApps, status.updatedCount, status.lastRun);
+			: status.restoring
+				? t.restored(status.updatedCount)
+				: status.lastRun === t.waitingLogin
+					? (account ? t.idle : t.waitingLoginHint)
+					: t.scanSummary(status.totalApps, status.updatedCount, status.lastRun);
 
 	return (
 		<>
 			<ToggleField
 				label={t.enableLabel}
 				description={t.enableDesc}
+				disabled={busy}
 				checked={cfg.enabled}
 				onChange={(val) => {
 					updateCfg({ enabled: val });
-					if (val && isLoggedIn) scanAllInstalledApps();
 				}}
 			/>
 			<ToggleField
 				label={t.overrideLabel}
 				description={t.overrideDesc}
+				disabled={busy}
 				checked={cfg.overrideSteamDecide}
 				onChange={(val) => updateCfg({ overrideSteamDecide: val })}
 			/>
 			<ButtonItem
 				label={t.scanBtnLabel}
 				description={statusText}
-				disabled={status.scanning}
-				onClick={() => scanAllInstalledApps()}
+				disabled={busy || !account || !cfg.enabled}
+				onClick={() => run()}
 			>
-				{status.scanning ? t.scanBtnBusy : t.scanBtnIdle}
+				{status.scanning && !status.restoring ? t.scanBtnBusy : t.scanBtnIdle}
+			</ButtonItem>
+			<ButtonItem label={t.restore} description={t.restoreHint} disabled={busy || !account} onClick={() => run(true)}>
+				{status.scanning && status.restoring ? t.restoring : t.restore}
 			</ButtonItem>
 			<Field label={t.statusLabel} description={statusText} />
 		</>
