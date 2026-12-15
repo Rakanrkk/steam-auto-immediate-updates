@@ -1,7 +1,7 @@
 [plugin]
 id = "rakanrkk.auto-immediate-updates"
 name = "Auto Immediate Updates"
-version = "1.0.1"
+version = "1.0.2"
 author = "Rakanrkk"
 description = "Automatically switches installed Steam games using the global update setting to Immediately download updates."
 

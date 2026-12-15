@@ -33,8 +33,11 @@ interface PluginConfig {
 interface ScanStatus {
 	scanning: boolean;
 	restoring?: boolean;
+	empty?: boolean;
 	totalApps: number;
 	updatedCount: number;
+	processed: number;
+	failed: number;
 	lastRun: string;
 	lastError?: string;
 }
@@ -44,6 +47,8 @@ const isZh = typeof navigator !== 'undefined' && navigator.language?.toLowerCase
 const t = isZh
 	? {
 			idle: '等待扫描',
+			empty: '当前账号没有恢复记录，自动扫描设置未变。',
+			failed: (n: number) => `，${n} 项读取或写入失败，请重试`,
 			waitingLogin: '等待账号登录',
 			waitingLoginHint: '等待账号登录（登录后将自动扫描）',
 			scanning: '正在扫描已安装游戏…',
@@ -61,12 +66,14 @@ const t = isZh
 			scanBtnIdle: '立即扫描',
 			statusLabel: '状态',
 			restore: '恢复之前的设置',
-			restoreHint: '关闭自动扫描，恢复当前账号下由插件改为立即下载且仍保持该设置的已安装游戏。',
+			restoreHint: '有记录时关闭自动扫描，恢复当前账号下由插件改为立即下载且仍保持该设置的已安装游戏。',
 			restoring: '正在恢复…',
 			restored: (count: number) => `已恢复 ${count} 项，自动扫描已关闭`,
 		}
 	: {
 			idle: 'Waiting for scan',
+			empty: 'No saved policies for this account. Automatic scans are unchanged.',
+			failed: (n: number) => `. Could not read or update ${n} apps. Please retry.`,
 			waitingLogin: 'Waiting for login',
 			waitingLoginHint: 'Waiting for account login (will scan automatically)',
 			scanning: 'Scanning installed apps…',
@@ -84,7 +91,8 @@ const t = isZh
 			scanBtnIdle: 'Scan now',
 			statusLabel: 'Status',
 			restore: 'Restore previous settings',
-			restoreHint: 'Turns off automatic scans and restores installed games still set to immediate updates by this plugin for this account.',
+			restoreHint:
+				'If history exists, turns off automatic scans and restores installed games still set to immediate updates by this plugin for this account.',
 			restoring: 'Restoring…',
 			restored: (count: number) => `Restored ${count} apps. Automatic scans are off.`,
 		};
@@ -103,6 +111,8 @@ let currentStatus: ScanStatus = {
 	scanning: false,
 	totalApps: 0,
 	updatedCount: 0,
+	processed: 0,
+	failed: 0,
 	lastRun: t.waitingLogin,
 };
 const statusListeners = new Set<(s: ScanStatus) => void>();
@@ -154,24 +164,27 @@ function unsubscribe(handle?: Subscription) {
 	}
 }
 
+// A null result means read failure. Undefined means the app is intentionally excluded.
 const pending = new Set<() => void>();
 
-function readBehavior(id: number): Promise<number | undefined> {
+function readBehavior(id: number): Promise<number | undefined | null> {
 	return new Promise((resolve) => {
 		let handle: Subscription | undefined;
-		const finish = (value?: number) => {
+		const finish = (value: number | undefined | null) => {
 			if (!pending.delete(cancel)) return;
 			window.clearTimeout(timer);
 			unsubscribe(handle);
 			resolve(value);
 		};
-		const cancel = () => finish();
+		const cancel = () => finish(null);
 		pending.add(cancel);
 		const timer = window.setTimeout(cancel, 5000);
 		try {
 			handle = SteamClient.Apps.RegisterForAppDetails(id, (details) => {
-				if (!details) return;
-				finish(details.bHasAnyLocalContent && !details.bIsThirdPartyUpdater ? details.eAutoUpdateValue : undefined);
+				if (!details || (details.unAppID && details.unAppID !== id)) return;
+				finish(
+					details.bHasAnyLocalContent && !details.bIsThirdPartyUpdater ? (details.eAutoUpdateValue ?? null) : undefined
+				);
 			});
 			// Steam can deliver a cached value before returning the handle.
 			if (!pending.has(cancel)) unsubscribe(handle);
@@ -185,8 +198,32 @@ async function run(restore = false) {
 	if (!ready || saving || currentStatus.scanning || !account || (!restore && !currentConfig.enabled)) return;
 	const session = generation;
 	const key = 'originals_' + account;
-	setStatus({ scanning: true, restoring: restore, lastError: undefined });
+	setStatus({
+		scanning: true,
+		restoring: restore,
+		empty: false,
+		processed: 0,
+		totalApps: 0,
+		updatedCount: 0,
+		failed: 0,
+		lastError: undefined,
+	});
 	try {
+		const raw = (await pluginConfig.getAll<Record<string, string>>())?.[key];
+		const originals: Originals = JSON.parse(raw ?? '{}');
+		if (
+			!originals ||
+			typeof originals !== 'object' ||
+			Array.isArray(originals) ||
+			Object.entries(originals).some(([k, v]) => !/^[1-9]\d*$/.test(k) || (v !== 0 && v !== 3))
+		) {
+			throw new Error('Invalid restore history');
+		}
+		if (session !== generation) return;
+		if (restore && !Object.keys(originals).length) {
+			setStatus({ empty: true });
+			return;
+		}
 		if (restore && currentConfig.enabled) {
 			saving = true;
 			try {
@@ -196,12 +233,7 @@ async function run(restore = false) {
 				setStatus({});
 			}
 		}
-		const raw = (await pluginConfig.getAll<Record<string, string>>())?.[key];
-		const originals: Originals = JSON.parse(raw ?? '{}');
-		if (!originals || typeof originals !== 'object' || Array.isArray(originals) ||
-			Object.entries(originals).some(([k, v]) => !/^[1-9]\d*$/.test(k) || (v !== 0 && v !== 3))) {
-			throw new Error('Invalid restore history');
-		}
+		if (session !== generation) return;
 		const folders = await SteamClient.InstallFolder.GetInstallFolders();
 		const installed = new Set<number>();
 		for (const folder of folders || []) {
@@ -211,7 +243,10 @@ async function run(restore = false) {
 		}
 
 		const ids = Array.from(installed);
+		if (generation !== session) return;
+		setStatus({ totalApps: ids.length });
 		let updated = 0;
+		let failed = 0;
 		for (let i = 0; i < ids.length; i += 8) {
 			if (generation !== session) return;
 			const batch = ids.slice(i, i + 8);
@@ -221,7 +256,9 @@ async function run(restore = false) {
 			let dirty = false;
 			batch.forEach((id, index) => {
 				const value = values[index];
-				if (value === 2) {
+				if (value === null) {
+					failed++;
+				} else if (value === 2) {
 					if (restore) changes.set(id, originals[id]);
 				} else if (!restore && (value === 0 || (value === 3 && currentConfig.overrideSteamDecide))) {
 					originals[id] = value;
@@ -238,7 +275,14 @@ async function run(restore = false) {
 			if (!restore && dirty) await pluginConfig.set(key, JSON.stringify(originals));
 			for (const [id, value] of changes) {
 				if (generation !== session) return;
-				await SteamClient.Apps.SetAppAutoUpdateBehavior(id, value);
+				try {
+					await SteamClient.Apps.SetAppAutoUpdateBehavior(id, value);
+				} catch (err) {
+					console.warn('[auto-immediate-updates] Failed to update', id, err);
+					failed++;
+					continue;
+				}
+				if (generation !== session) return;
 				if (restore) {
 					delete originals[id];
 					dirty = true;
@@ -246,8 +290,11 @@ async function run(restore = false) {
 				updated++;
 			}
 			if (restore && dirty) await pluginConfig.set(key, JSON.stringify(originals));
+			if (generation !== session) return;
+			setStatus({ processed: i + batch.length, updatedCount: updated, failed });
 		}
-		if (generation === session) setStatus({ totalApps: ids.length, updatedCount: updated, lastRun: new Date().toLocaleTimeString() });
+		if (generation === session)
+			setStatus({ totalApps: ids.length, updatedCount: updated, lastRun: new Date().toLocaleTimeString() });
 	} catch (err) {
 		if (generation === session) setStatus({ lastError: String(err) });
 	} finally {
@@ -259,10 +306,17 @@ function changeAccount(id: string) {
 	if (account === id) return;
 	account = id;
 	generation++;
-	pending.forEach(cancel => cancel());
+	pending.forEach((cancel) => cancel());
 	if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
 	debounceTimer = undefined;
-	setStatus({ scanning: false, restoring: false, lastRun: t.waitingLogin, lastError: undefined });
+	setStatus({
+		scanning: false,
+		restoring: false,
+		failed: 0,
+		empty: false,
+		lastRun: t.waitingLogin,
+		lastError: undefined,
+	});
 	scheduleScan();
 }
 
@@ -294,23 +348,33 @@ function initializePlugin(): () => void {
 		if (disposed) return;
 		if (!(await waitForSteamClientReady(30000, () => disposed))) throw new Error('SteamClient unavailable');
 		if (disposed) return;
-		handles.push(SteamClient.User.RegisterForLoginStateChange((_name, state) => {
-			if (disposed) return;
-			if (state === 7) scheduleScan();
-			else changeAccount('');
-		}));
-		handles.push(SteamClient.User.RegisterForCurrentUserChanges((user) => {
-			if (!disposed) changeAccount(user?.strSteamID && user.strSteamID !== '0' ? user.strSteamID : '');
-		}));
-		handles.push(SteamClient.InstallFolder.RegisterForInstallFolderChanges(() => {
-			if (!disposed) scheduleScan();
-		}));
+		handles.push(
+			SteamClient.User.RegisterForLoginStateChange((_name, state) => {
+				if (disposed) return;
+				if (state === 7) scheduleScan();
+				else changeAccount('');
+			})
+		);
+		handles.push(
+			SteamClient.User.RegisterForCurrentUserChanges((user) => {
+				if (!disposed) changeAccount(user?.strSteamID && user.strSteamID !== '0' ? user.strSteamID : '');
+			})
+		);
+		handles.push(
+			SteamClient.InstallFolder.RegisterForInstallFolderChanges(() => {
+				if (!disposed) scheduleScan();
+			})
+		);
 		ready = true;
 		setStatus({});
 		scheduleScan();
 	}
-	init().catch(err => {
-		if (!disposed) setStatus({ lastError: String(err) });
+	init().catch((err) => {
+		handles.splice(0).forEach(unsubscribe);
+		if (!disposed) {
+			changeAccount('');
+			setStatus({ lastError: String(err) });
+		}
 	});
 	return () => {
 		disposed = true;
@@ -343,10 +407,10 @@ const SettingsContent = () => {
 	const updateCfg = async (patch: Partial<PluginConfig>) => {
 		if (!ready || saving || currentStatus.scanning) return;
 		saving = true;
-		setStatus({ lastError: undefined, restoring: false });
+		setStatus({ lastError: undefined, restoring: false, empty: false, failed: 0, lastRun: t.waitingLogin });
 		try {
 			await saveConfig({ ...currentConfig, ...patch });
-			if (patch.enabled) scheduleScan(0);
+			if (patch.enabled && ready) scheduleScan(0);
 		} catch (err) {
 			setStatus({ lastError: String(err) });
 		} finally {
@@ -355,15 +419,22 @@ const SettingsContent = () => {
 		}
 	};
 
-	const statusText = status.scanning
-		? (status.restoring ? t.restoring : t.scanning)
+	const summary = status.scanning
+		? (status.restoring ? t.restoring : t.scanning) +
+			(status.totalApps ? ` ${status.processed}/${status.totalApps}` : '')
 		: status.lastError
 			? t.scanError(status.lastError)
-			: status.restoring
-				? t.restored(status.updatedCount)
-				: status.lastRun === t.waitingLogin
-					? (account ? t.idle : t.waitingLoginHint)
-					: t.scanSummary(status.totalApps, status.updatedCount, status.lastRun);
+			: status.empty
+				? t.empty
+				: status.restoring
+					? t.restored(status.updatedCount)
+					: status.lastRun === t.waitingLogin
+						? account
+							? t.idle
+							: t.waitingLoginHint
+						: t.scanSummary(status.totalApps, status.updatedCount, status.lastRun);
+
+	const statusText = summary + (status.failed ? t.failed(status.failed) : '');
 
 	return (
 		<>
@@ -383,12 +454,7 @@ const SettingsContent = () => {
 				checked={cfg.overrideSteamDecide}
 				onChange={(val) => updateCfg({ overrideSteamDecide: val })}
 			/>
-			<ButtonItem
-				label={t.scanBtnLabel}
-				description={statusText}
-				disabled={busy || !account || !cfg.enabled}
-				onClick={() => run()}
-			>
+			<ButtonItem label={t.scanBtnLabel} disabled={busy || !account || !cfg.enabled} onClick={() => run()}>
 				{status.scanning && !status.restoring ? t.scanBtnBusy : t.scanBtnIdle}
 			</ButtonItem>
 			<ButtonItem label={t.restore} description={t.restoreHint} disabled={busy || !account} onClick={() => run(true)}>

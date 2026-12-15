@@ -15,9 +15,11 @@ Steam's global Download settings only offer *Let Steam decide when to update* an
 
 ## Restoring previous settings
 
-**Restore previous settings** turns off automatic scans and restores the original update policy for installed games this plugin changed on the current account. Games that are no longer set to immediate updates are left alone. Unavailable games can be retried after reinstalling. Re-enable automatic scans when you want the plugin to apply its rules again.
+When this account has saved policies, **Restore previous settings** turns off automatic scans for the plugin and restores the original update policy for installed games this plugin changed on the current account. Games that are no longer set to immediate updates are left alone. Unavailable games can be retried after reinstalling. Re-enable automatic scans when you want the plugin to apply its rules again.
 
 Settings migrate from local storage to Millennium’s plugin configuration on first use. History starts with version 1.0.1. Changes made by earlier versions cannot be reconstructed.
+
+Scan progress and failed reads or writes appear in the status field. Retry a partial restore with the same button. An empty history leaves automatic scans unchanged.
 
 ## Requirements
 
@@ -36,6 +38,8 @@ npm install
 npm run build
 ```
 
+Run the mocked Steam and Millennium regression tests with `npm test` (Node.js 22.13+ or 24+). They do not require a running Steam client.
+
 For a release package:
 
 ```bash
@@ -48,4 +52,4 @@ npm run build:release
 
 用于 Steam 桌面端插件框架 Millennium 的小工具。Steam 全局设置不提供“立即下载更新”，未常玩的游戏会被自动延后几天更新。本插件会在账号登录后及安装新游戏时，自动把“使用全局设置”的游戏切换为“立即下载更新”，同时保留你手动设为“仅在启动时更新”的例外。
 
-点击“恢复之前的设置”会关闭自动扫描，按当前账号恢复插件改动过且仍为“立即下载更新”的已安装游戏。未安装的游戏可在重装后再次恢复。首次运行会迁移旧版配置，恢复记录从 1.0.1 版开始，无法追溯旧版改动。
+当前账号有恢复记录时，点击“恢复之前的设置”会关闭插件的自动扫描，按当前账号恢复插件改动过且仍为“立即下载更新”的已安装游戏。未安装的游戏可在重装后再次恢复。首次运行会迁移旧版配置，恢复记录从 1.0.1 版开始，无法追溯旧版改动。状态栏会显示处理进度和失败数量，部分失败可再次点击恢复。
